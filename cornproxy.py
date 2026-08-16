@@ -13,12 +13,50 @@ import hashlib
 import struct
 import json
 import configparser
+import ipaddress
 from datetime import datetime
 from urllib.parse import urlparse
 from collections import defaultdict
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from io import BytesIO
 from network_utils import DNSTunnel, create_dual_stack_socket
+
+# Security constants for cornproxy
+BLOCKED_NETWORKS = [
+    ipaddress.ip_network('127.0.0.0/8'),      # localhost
+    ipaddress.ip_network('10.0.0.0/8'),       # Private network
+    ipaddress.ip_network('172.16.0.0/12'),    # Private network
+    ipaddress.ip_network('192.168.0.0/16'),   # Private network
+    ipaddress.ip_network('169.254.0.0/16'),   # Link-local
+    ipaddress.ip_network('0.0.0.0/8'),        # Current network
+    ipaddress.ip_network('224.0.0.0/4'),      # Multicast
+    ipaddress.ip_network('240.0.0.0/4'),      # Reserved
+]
+
+def is_ip_allowed(host: str) -> bool:
+    """Check if host/IP is allowed (not internal/private)."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            resolved_ips = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+            for info in resolved_ips:
+                ip = ipaddress.ip_address(info[4][0])
+                if _is_ip_blocked(ip):
+                    logging.warning(f"Host {host} resolves to blocked IP {ip}")
+                    return False
+            return True
+        except Exception as e:
+            logging.error(f"Failed to resolve host {host}: {e}")
+            return False
+    return not _is_ip_blocked(ip)
+
+def _is_ip_blocked(ip) -> bool:
+    """Check if IP is in blocked ranges."""
+    for network in BLOCKED_NETWORKS:
+        if ip in network:
+            return True
+    return False
 
 try:
     from rich.console import Console
@@ -398,9 +436,17 @@ def load_bridges_from_file(filename=None):
                     continue
                 try:
                     host, port = line.split(':')
-                    bridges.append((host, int(port), 0.0, time.time()))
-                except:
-                    logging.warning(f"Invalid bridge line: {line}")
+                    host = host.strip()
+                    port = int(port.strip())
+                    
+                    # Security: validate bridge host
+                    if not is_ip_allowed(host):
+                        logging.warning(f"Bridge {host}:{port} uses blocked IP, skipping")
+                        continue
+                    
+                    bridges.append((host, port, 0.0, time.time()))
+                except Exception as e:
+                    logging.warning(f"Invalid bridge line '{line}': {e}")
     except FileNotFoundError:
         logging.info(f"Bridge file {filename} not found")
     return bridges
@@ -415,13 +461,20 @@ def save_bridges_to_file(filename=None):
             f.write("# Format: host:port\n\n")
             with bridge_pool_lock:
                 for host, port, ping, _ in bridge_pool:
-                    f.write(f"{host}:{port}\n")
+                    # Only save valid bridges
+                    if is_ip_allowed(host):
+                        f.write(f"{host}:{port}\n")
         logging.info(f"Saved {len(bridge_pool)} bridges to {filename}")
     except Exception as e:
         logging.error(f"Failed to save bridges: {e}")
 
 def test_bridge(host, port, timeout=10):
     """Test if bridge is reachable and responsive."""
+    # Security: validate bridge host before testing
+    if not is_ip_allowed(host):
+        logging.warning(f"Bridge test blocked for {host}:{port} - private/internal IP")
+        return False, None
+    
     start = time.time()
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -532,6 +585,11 @@ def fetch_free_proxies():
     return proxies
 
 def test_proxy(proto, ip, port, user, password, timeout=10):
+    # Security: validate proxy IP before testing
+    if not is_ip_allowed(ip):
+        logging.warning(f"Proxy test blocked for {ip}:{port} - private/internal IP")
+        return False, None
+
     target_host = "httpbin.org"
     target_port = 80
     start = time.time()
